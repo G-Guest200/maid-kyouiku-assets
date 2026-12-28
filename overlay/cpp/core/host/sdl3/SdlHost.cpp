@@ -60,20 +60,27 @@ namespace krkr::android {
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(TVP_PLATFORM_ANDROID)
+#include "ScriptMgnIntf.h"
+bool TVPIsTouchUiInstalled();
+#endif
 
 #include "HostDecls.h"
 #include "Platform.h"
@@ -632,6 +639,19 @@ namespace krkr::sdl {
             bool touchEnabled = false;
             bool scaling = false;
             bool rotating = false;
+            bool syntheticCtrlHeld = false;
+            bool twoFingerActive = false;
+            bool twoFingerScrolled = false;
+            Uint32 twoFingerStartTick = 0;
+            float twoFingerStartMidY = 0.0f;
+            float twoFingerWheelAccum = 0.0f;
+            float twoFingerMaxTravel = 0.0f;
+            SDL_FPoint twoFingerStart0{};
+            SDL_FPoint twoFingerStart1{};
+            bool singleSwipeActive = false;
+            bool singleSwipeLockedHorizontal = false;
+            SDL_FPoint singleTouchStart{};
+            float singleSwipeWheelAccum = 0.0f;
             tTVPBorderStyle borderStyle = bsSizeable;
 
             bool Front() const {
@@ -2345,7 +2365,67 @@ namespace krkr::sdl {
                                       0, contact.id, true);
                 }
                 scaling = rotating = false;
+                twoFingerActive = false;
+                twoFingerScrolled = false;
+                singleSwipeActive = false;
+                singleSwipeLockedHorizontal = false;
+                singleSwipeWheelAccum = 0.0f;
             }
+        public:
+            void SendSyntheticRightClick(
+                std::optional<SDL_FPoint> at = std::nullopt) {
+                if(!Live() || !GetFormEnabled())
+                    return;
+                CancelTouchMouse();
+                const float rx =
+                    at ? at->x : static_cast<float>(layerWidth) * 0.5f;
+                const float ry =
+                    at ? at->y : static_cast<float>(layerHeight) * 0.5f;
+                const float cx =
+                    std::clamp(rx, 0.0f, static_cast<float>(std::max(0, layerWidth - 1)));
+                const float cy =
+                    std::clamp(ry, 0.0f, static_cast<float>(std::max(0, layerHeight - 1)));
+                SetPointerLayer(cx, cy);
+                auto &state = input::sharedState();
+                const auto rkey = buttonKeys[mbRight];
+                state.press(rkey);
+                TVPPostInputEvent(new tTVPOnMouseDownInputEvent(
+                    native, mouseX, mouseY, mbRight, ShiftFlags()));
+                state.release(rkey);
+                TVPPostInputEvent(new tTVPOnMouseUpInputEvent(
+                    native, mouseX, mouseY, mbRight, ShiftFlags(), false));
+            }
+            void SendSyntheticKeyTap(unsigned vk) {
+                if(!Live() || !GetFormEnabled() || vk == 0)
+                    return;
+                auto &state = input::sharedState();
+                const bool wasDown = state.isDown(vk);
+                if(!wasDown)
+                    state.press(vk);
+                InternalKeyDown(static_cast<tjs_uint16>(vk), ShiftFlags());
+                if(!wasDown)
+                    state.release(vk);
+                OnKeyUp(static_cast<tjs_uint16>(vk), ShiftFlags());
+            }
+            void SetSyntheticCtrlHeld(bool down) {
+                if(!Live())
+                    return;
+                if(syntheticCtrlHeld == down)
+                    return;
+                syntheticCtrlHeld = down;
+                auto &state = input::sharedState();
+                const unsigned vk = input::key::control;
+                if(down) {
+                    if(!state.isDown(vk))
+                        state.press(vk);
+                    InternalKeyDown(static_cast<tjs_uint16>(vk), ShiftFlags());
+                } else {
+                    if(state.isDown(vk))
+                        state.release(vk);
+                    OnKeyUp(static_cast<tjs_uint16>(vk), ShiftFlags());
+                }
+            }
+        private:
             void DeliverTouch(const SDL_TouchFingerEvent &event) {
                 if(!touchEnabled || !GetFormEnabled())
                     return;
@@ -2381,9 +2461,32 @@ namespace krkr::sdl {
                     SyncTouchPointer(event.x, event.y);
                     native->OnTouchDown(event.x, event.y, 0, 0, nextContact);
                     if(contacts.size() == 1) {
+                        twoFingerActive = false;
+                        twoFingerScrolled = false;
+                        singleSwipeActive = false;
+                        singleSwipeLockedHorizontal = false;
+                        singleTouchStart = position;
+                        singleSwipeWheelAccum = 0.0f;
                         TouchMouseDown(event.x, event.y, tick, nextContact);
                     } else if(contacts.size() == 2) {
                         CancelTouchMouse();
+                        singleSwipeActive = false;
+                        singleSwipeLockedHorizontal = false;
+                        if(android) {
+                            twoFingerActive = true;
+                            twoFingerScrolled = false;
+                            twoFingerStartTick = tick;
+                            twoFingerStart0 = contacts[0].position;
+                            twoFingerStart1 = contacts[1].position;
+                            twoFingerStartMidY =
+                                (contacts[0].position.y +
+                                 contacts[1].position.y) *
+                                0.5f;
+                            twoFingerWheelAccum = 0.0f;
+                            twoFingerMaxTravel = 0.0f;
+                        }
+                    } else {
+                        twoFingerActive = false;
                     }
                 } else if(contact != contacts.end()) {
                     if(validPosition) {
@@ -2400,7 +2503,94 @@ namespace krkr::sdl {
                                             point.id);
                         if(Live() && touchEnabled)
                             UpdateGestures();
+                        if(Live() && android && twoFingerActive &&
+                           contacts.size() == 2) {
+                            const float t0 = std::hypot(
+                                contacts[0].position.x - twoFingerStart0.x,
+                                contacts[0].position.y - twoFingerStart0.y);
+                            const float t1 = std::hypot(
+                                contacts[1].position.x - twoFingerStart1.x,
+                                contacts[1].position.y - twoFingerStart1.y);
+                            twoFingerMaxTravel =
+                                std::max(twoFingerMaxTravel, std::max(t0, t1));
+                            const float midX =
+                                (contacts[0].position.x +
+                                 contacts[1].position.x) *
+                                0.5f;
+                            const float midY =
+                                (contacts[0].position.y +
+                                 contacts[1].position.y) *
+                                0.5f;
+                            twoFingerWheelAccum += (midY - twoFingerStartMidY);
+                            twoFingerStartMidY = midY;
+                            while(twoFingerWheelAccum >= 38.0f) {
+                                twoFingerWheelAccum -= 38.0f;
+                                twoFingerScrolled = true;
+                                SetPointerLayer(midX, midY);
+                                TVPPostInputEvent(new tTVPOnMouseWheelInputEvent(
+                                    native, ShiftFlags(), 120, mouseX, mouseY));
+                            }
+                            while(twoFingerWheelAccum <= -38.0f) {
+                                twoFingerWheelAccum += 38.0f;
+                                twoFingerScrolled = true;
+                                SetPointerLayer(midX, midY);
+                                TVPPostInputEvent(new tTVPOnMouseWheelInputEvent(
+                                    native, ShiftFlags(), -120, mouseX, mouseY));
+                            }
+                        } else if(Live() && android && contacts.size() == 1 &&
+                                  point.id == touchMouseContactId) {
+                            if(singleSwipeActive) {
+                                singleSwipeWheelAccum +=
+                                    (position.y - singleTouchStart.y);
+                                singleTouchStart = position;
+                                while(singleSwipeWheelAccum >= 55.0f) {
+                                    singleSwipeWheelAccum -= 55.0f;
+                                    SetPointerLayer(position.x, position.y);
+                                    TVPPostInputEvent(
+                                        new tTVPOnMouseWheelInputEvent(
+                                            native, ShiftFlags(), 120, mouseX,
+                                            mouseY));
+                                }
+                                while(singleSwipeWheelAccum <= -55.0f) {
+                                    singleSwipeWheelAccum += 55.0f;
+                                    SetPointerLayer(position.x, position.y);
+                                    TVPPostInputEvent(
+                                        new tTVPOnMouseWheelInputEvent(
+                                            native, ShiftFlags(), -120, mouseX,
+                                            mouseY));
+                                }
+                            } else if(touchMouseActive &&
+                                      singleTouchStart.x <
+                                          static_cast<float>(layerWidth) -
+                                              110.0f) {
+                                const float totalDx =
+                                    position.x - singleTouchStart.x;
+                                const float totalDy =
+                                    position.y - singleTouchStart.y;
+                                if(!singleSwipeLockedHorizontal &&
+                                   std::abs(totalDx) >= 24.0f &&
+                                   std::abs(totalDx) >
+                                       std::abs(totalDy) * 1.2f) {
+                                    singleSwipeLockedHorizontal = true;
+                                } else if(!singleSwipeLockedHorizontal &&
+                                          std::abs(totalDy) >= 105.0f &&
+                                          std::abs(totalDy) >
+                                              std::abs(totalDx) * 2.4f) {
+                                    singleSwipeActive = true;
+                                    CancelTouchMouse();
+                                    singleTouchStart = position;
+                                    singleSwipeWheelAccum = 0.0f;
+                                    SetPointerLayer(position.x, position.y);
+                                    TVPPostInputEvent(
+                                        new tTVPOnMouseWheelInputEvent(
+                                            native, ShiftFlags(),
+                                            totalDy > 0.0f ? 120 : -120, mouseX,
+                                            mouseY));
+                                }
+                            }
+                        }
                         if(Live() && touchEnabled && touchMouseActive &&
+                           !singleSwipeActive &&
                            point.id == touchMouseContactId &&
                            contacts.size() == 1)
                             TouchMouseMove(position.x, position.y);
@@ -2415,6 +2605,32 @@ namespace krkr::sdl {
                         if(touchMouseActive && point.id == touchMouseContactId)
                             TouchMouseUp(point.position.x, point.position.y,
                                          tick, cancelled);
+                        if(contacts.empty()) {
+                            if(Live() && android && twoFingerActive &&
+                               !twoFingerScrolled && !cancelled) {
+                                const Uint32 elapsed =
+                                    (tick >= twoFingerStartTick)
+                                    ? (tick - twoFingerStartTick)
+                                    : 9999u;
+                                if(elapsed <= 360u &&
+                                   twoFingerMaxTravel < 55.0f) {
+                                    const SDL_FPoint mid{
+                                        (twoFingerStart0.x +
+                                         twoFingerStart1.x) *
+                                            0.5f,
+                                        (twoFingerStart0.y +
+                                         twoFingerStart1.y) *
+                                            0.5f
+                                    };
+                                    SendSyntheticRightClick(mid);
+                                }
+                            }
+                            twoFingerActive = false;
+                            twoFingerScrolled = false;
+                            singleSwipeActive = false;
+                            singleSwipeLockedHorizontal = false;
+                            singleSwipeWheelAccum = 0.0f;
+                        }
                     }
                 } else {
                     return;
@@ -2538,10 +2754,11 @@ namespace krkr::sdl {
                 const auto windowPoint = WindowPoint(x, y);
                 TrackLeftDrag(float(windowPoint.x), float(windowPoint.y));
                 unsigned clicks = 1;
+                const tjs_int dblSlop = android ? 36 : 4;
                 if(hasLastTouchMouseClick && tick >= lastTouchMouseClickTick &&
                    tick - lastTouchMouseClickTick <= 500 &&
-                   std::abs(mouseX - lastTouchMouseClickX) <= 4 &&
-                   std::abs(mouseY - lastTouchMouseClickY) <= 4)
+                   std::abs(mouseX - lastTouchMouseClickX) <= dblSlop &&
+                   std::abs(mouseY - lastTouchMouseClickY) <= dblSlop)
                     clicks = 2;
                 touchMouseClicks = clicks;
                 touchMouseActive = true;
@@ -2641,10 +2858,12 @@ namespace krkr::sdl {
             }
             void TrackLeftDrag(float x, float y) {
                 // Measure in native window points, independent of the layer
-                // scale.
+                // scale. Allow a generous touch slop so slight finger wobble
+                // does not cancel clicks on high-DPI screens.
+                const float slop = touchMouseActive ? 42.0f : 4.0f;
                 if(leftPress &&
-                   (std::abs(x - leftPress->x) > 4 ||
-                    std::abs(y - leftPress->y) > 4))
+                   (std::abs(x - leftPress->x) > slop ||
+                    std::abs(y - leftPress->y) > slop))
                     leftPress.reset();
             }
             void HandleKey(const SDL_KeyboardEvent &event) {
@@ -2799,6 +3018,12 @@ namespace krkr::sdl {
                 touchMousePressed = false;
                 touchMouseActive = false;
                 hasLastTouchMouseClick = false;
+                syntheticCtrlHeld = false;
+                twoFingerActive = false;
+                twoFingerScrolled = false;
+                singleSwipeActive = false;
+                singleSwipeLockedHorizontal = false;
+                singleSwipeWheelAccum = 0.0f;
                 nextMouseKeyStep = 0;
                 ResetMouseVelocity();
                 for(auto key : input::sharedState().releaseAll()) {
@@ -2960,6 +3185,72 @@ namespace krkr::sdl {
         };
 
 #if defined(TVP_PLATFORM_ANDROID)
+        struct AndroidCommand {
+            enum class Kind { RightClick, KeyTap, CtrlHeld, TjsAction } kind;
+            unsigned vk = 0;
+            bool flag = false;
+            std::string text;
+        };
+        std::mutex gAndroidCmdMutex;
+        std::deque<AndroidCommand> gAndroidCmdQueue;
+        std::atomic<int> gAndroidHudState{ 0 };
+        Uint64 gLastHudStatePollNs = 0;
+
+        void DrainAndroidCommands() {
+            std::deque<AndroidCommand> pending;
+            {
+                std::lock_guard<std::mutex> lock(gAndroidCmdMutex);
+                if(gAndroidCmdQueue.empty())
+                    return;
+                pending.swap(gAndroidCmdQueue);
+            }
+            auto *target = ControlTarget();
+            for(const auto &cmd : pending) {
+                switch(cmd.kind) {
+                    case AndroidCommand::Kind::RightClick:
+                        if(target)
+                            target->SendSyntheticRightClick();
+                        break;
+                    case AndroidCommand::Kind::KeyTap:
+                        if(target)
+                            target->SendSyntheticKeyTap(cmd.vk);
+                        break;
+                    case AndroidCommand::Kind::CtrlHeld:
+                        if(target)
+                            target->SetSyntheticCtrlHeld(cmd.flag);
+                        break;
+                    case AndroidCommand::Kind::TjsAction:
+                        if(TVPGetScriptEngine() && !cmd.text.empty()) {
+                            try {
+                                ttstr script =
+                                    ttstr(TJS_W("if(typeof global.__TouchUiAction == 'Object') global.__TouchUiAction('")) +
+                                    ttstr(cmd.text.c_str()) +
+                                    ttstr(TJS_W("');"));
+                                TVPExecuteScript(script);
+                            } catch(...) {}
+                        }
+                        break;
+                }
+            }
+        }
+
+        void PollAndroidHudState(Uint64 nowNs) {
+            if(!TVPGetScriptEngine() || !TVPIsTouchUiInstalled())
+                return;
+            if(gLastHudStatePollNs != 0 &&
+               nowNs - gLastHudStatePollNs < 250ULL * SDL_NS_PER_MS)
+                return;
+            gLastHudStatePollNs = nowNs;
+            try {
+                tTJSVariant res;
+                TVPExecuteExpression(
+                    ttstr(TJS_W("(typeof global.__TouchUiGetState == 'Object') ? global.__TouchUiGetState() : 0")),
+                    &res);
+                gAndroidHudState.store(static_cast<int>(res.AsInteger()),
+                                       std::memory_order_relaxed);
+            } catch(...) {}
+        }
+
         // SDL 3.4.8 on Android posts SDL_ANDROID_LIFECYCLE_WAKE unconditionally
         // from SDL_SendWakeupEvent() whenever SDL_PumpEventsInternal(true) pushes
         // SDL_EVENT_POLL_SENTINEL inside SDL_WaitEventTimeoutNS(), causing
@@ -3080,6 +3371,9 @@ namespace krkr::sdl {
                 else
                     TVPOnHostBackground();
             }
+#if defined(TVP_PLATFORM_ANDROID)
+            DrainAndroidCommands();
+#endif
             // 控制模式下窗口事件照常处理，但没有任何命令时不推进引擎：
             // 一帧只由 step 命令带来，与无头宿主同一套时间线。
             if(session->paused)
@@ -3116,6 +3410,9 @@ namespace krkr::sdl {
                                  TVPUpdateEngineFrame);
             ++session->frameCount;
             const auto now = SDL_GetTicksNS();
+#if defined(TVP_PLATFORM_ANDROID)
+            PollAndroidHudState(now);
+#endif
             const auto snapshot = windows;
             for(const auto &window : snapshot) {
                 if(session->measureUpdates)
@@ -3302,6 +3599,47 @@ namespace krkr::sdl {
         return static_cast<Window &>(window).CreateVideoPresentation(
             std::move(onFrame));
     }
+
+#if defined(TVP_PLATFORM_ANDROID)
+    void QueueAndroidRightClick() {
+        std::lock_guard<std::mutex> lock(gAndroidCmdMutex);
+        gAndroidCmdQueue.push_back(
+            AndroidCommand{ AndroidCommand::Kind::RightClick });
+    }
+
+    void QueueAndroidKeyTap(unsigned vk) {
+        if(vk == 0)
+            return;
+        std::lock_guard<std::mutex> lock(gAndroidCmdMutex);
+        gAndroidCmdQueue.push_back(
+            AndroidCommand{ AndroidCommand::Kind::KeyTap, vk, false, {} });
+    }
+
+    void QueueAndroidCtrlHeld(bool down) {
+        std::lock_guard<std::mutex> lock(gAndroidCmdMutex);
+        gAndroidCmdQueue.push_back(
+            AndroidCommand{ AndroidCommand::Kind::CtrlHeld, 0, down, {} });
+    }
+
+    void QueueAndroidTjsAction(const std::string &action) {
+        std::string safe;
+        safe.reserve(action.size());
+        for(char ch : action) {
+            if((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '_')
+                safe.push_back(ch);
+        }
+        if(safe.empty())
+            return;
+        std::lock_guard<std::mutex> lock(gAndroidCmdMutex);
+        gAndroidCmdQueue.push_back(AndroidCommand{
+            AndroidCommand::Kind::TjsAction, 0, false, std::move(safe) });
+    }
+
+    int GetAndroidHudState() {
+        return gAndroidHudState.load(std::memory_order_relaxed);
+    }
+#endif
 
 
     int Run(const std::string &game, const settings::RunSettings &options) {
