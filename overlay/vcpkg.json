@@ -1,0 +1,168 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "krkr2",
+  "version-string": "2.0.0-preview.3",
+  "features": {
+    "sdl3": {
+      "description": "SDL3 window and input dependencies",
+      "dependencies": [
+        {
+          "name": "sdl3",
+          "platform": "!linux"
+        },
+        {
+          "name": "sdl3",
+          "platform": "linux",
+          "features": [
+            "dbus",
+            "libdecor"
+          ]
+        }
+      ]
+    },
+    "engine": {
+      "description": "Complete runtime and bundled plugins",
+      "dependencies": [
+        "7zip",
+        "blend2d",
+        "ffmpeg",
+        "freetype",
+        "jxrlib",
+        "libarchive",
+        {"name": "libjpeg-turbo", "features": ["turbojpeg"]},
+        "picosha2",
+        "libpng",
+        "libvorbis",
+        {
+          "name": "libwebp",
+          "default-features": false,
+          "features": [
+            "simd"
+          ]
+        },
+        "lz4",
+        {
+          "name": "miniaudio",
+          "platform": "android"
+        },
+        {
+          "name": "oboe",
+          "platform": "android"
+        },
+        "openal-soft",
+        {
+          "name": "opusfile",
+          "default-features": false
+        },
+        "unrar",
+        {
+          "name": "vcpkg-cmake",
+          "host": true
+        },
+        "zstd",
+        "xxhash",
+        {
+          "name": "dirent",
+          "platform": "windows"
+        },
+        "sdl3-shadercross",
+        {
+          "name": "glslang",
+          "host": true,
+          "features": [
+            "tools"
+          ]
+        },
+        "zlib"
+      ]
+    },
+    "profile": {
+      "description": "Tracy client for the opt-in profiling build (never a default feature)",
+      "dependencies": [
+        {
+          "name": "tracy",
+          "default-features": false,
+          "features": [
+            "cli-tools"
+          ]
+        }
+      ]
+    },
+    "tests": {
+      "description": "Desktop Catch2 test framework",
+      "dependencies": [
+        {
+          "name": "catch2",
+          "default-features": false,
+          "platform": "!android & !ios"
+        }
+      ]
+    },
+    "tools": {
+      "description": "Command-line tools",
+      "dependencies": [
+        "zlib"
+      ]
+    },
+    "psd": {
+      "description": "PSD layered image plugin",
+      "dependencies": [
+        "boost-iostreams",
+        "boost-phoenix",
+        "boost-spirit"
+      ]
+    },
+    "archives": {
+      "description": "Headless ZIP archive validation",
+      "dependencies": [
+        "zlib"
+      ]
+    },
+    "foundation": {
+      "description": "TJS, logging and shared archive foundations",
+      "dependencies": [
+        {
+          "name": "boost-locale",
+          "default-features": false
+        },
+        "fmt",
+        "nlohmann-json",
+        "oniguruma",
+        "spdlog",
+        "frozen",
+        "utf8proc"
+      ]
+    },
+    "config": {
+      "description": "Writable storage host services without the game runtime",
+      "dependencies": []
+    },
+    "imageops": {
+      "description": "CPU image operations without the runtime or window backend",
+      "dependencies": []
+    },
+    "native-dialogs": {
+      "description": "Linux GTK native dialogs for the production SDL3 host",
+      "dependencies": [
+        {
+          "name": "gtk3",
+          "features": [
+            "wayland"
+          ],
+          "platform": "linux"
+        }
+      ]
+    },
+    "cli": {
+      "description": "Command-line parser used by the runtime and launch tests",
+      "dependencies": [
+        "argparse",
+        "zlib"
+      ]
+    }
+  },
+  "default-features": [
+    "foundation"
+  ],
+  "supports": "windows | linux | osx | android"
+}

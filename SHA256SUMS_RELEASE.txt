@@ -1,0 +1,2 @@
+17dacdf660c1fb52d173c34f60cf4f9c5779d5fe5dc2cb2c8e0bdcb354f45973  MaidKyouiku-1.0.0-arm64-v8a-release.apk
+588892a30dad8726b3da5e384bb99d000f05bb1c0322440dabe1ed0e44a1c2a3  krkr2-maidkyouiku-standalone.patch
